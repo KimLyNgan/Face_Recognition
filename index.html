@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Privacy-Preserving Face Enrollment & Verification Demo</title>
+  <style>
+    body { margin: 0; font-family: Arial, sans-serif; background: #111; color: #fff; text-align: center; }
+    h1 { margin: 15px 0; }
+    #container { position: relative; width: 640px; height: 480px; margin: 0 auto; border: 2px solid #444; border-radius: 8px; overflow: hidden; }
+    video, canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+    #controls { margin: 20px 0; }
+    button { padding: 10px 20px; margin: 8px; font-size: 16px; cursor: pointer; border: none; border-radius: 5px; background: #4CAF50; color: white; }
+    button:hover { background: #45a049; }
+    button:disabled { background: #555; cursor: not-allowed; }
+    #status { font-size: 18px; margin: 15px 0; min-height: 30px; }
+    #result { font-size: 24px; font-weight: bold; margin-top: 10px; }
+  </style>
+
+  <script type="module">
+    import { FilesetResolver, FaceLandmarker, DrawingUtils } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.js';
+
+    let faceLandmarker;
+    let running = false;
+    let enrolledTemplates = []; // Array of normalized averaged landmarks (multi-pose)
+    let isProcessing = false;
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const status = document.getElementById('status');
+    const resultDiv = document.getElementById('result');
+    const enrollBtn = document.getElementById('enrollBtn');
+    const verifyBtn = document.getElementById('verifyBtn');
+    const clearBtn = document.getElementById('clearBtn');
+
+    const drawingUtils = new DrawingUtils(ctx);
+
+    async function init() {
+      try {
+        status.textContent = "Loading WASM & Model... (may take 5-15s)";
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+        );
+
+        faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
+            delegate: "GPU" // GPU if supported, fallback CPU
+          },
+          runningMode: "VIDEO",
+          numFaces: 1,
+          outputFaceBlendshapes: true
+        });
+
+        status.textContent = "Model loaded! Opening webcam...";
+        await setupWebcam();
+        enrollBtn.disabled = false;
+        verifyBtn.disabled = false;
+        clearBtn.disabled = false;
+      } catch (error) {
+        status.textContent = "Error loading: " + error.message;
+        console.error(error);
+      }
+    }
+
+    async function setupWebcam() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ 
+          video: { width: 640, height: 480 } 
+        });
+        video.srcObject = stream;
+        video.onloadedmetadata = () => {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          status.textContent = "Webcam ready! Enroll at least one pose to start verification.";
+          running = true;
+          renderLoop();
+        };
+      } catch (err) {
+        status.textContent = "Webcam access denied: " + err.message + " (allow camera in browser settings)";
+      }
+    }
+
+    let lastVideoTime = -1;
+    function renderLoop() {
+      if (!running) return;
+
+      if (video.currentTime !== lastVideoTime) {
+        const results = faceLandmarker.detectForVideo(video, performance.now());
+
+        ctx.save();
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+        if (results.faceLandmarks?.length > 0) {
+          const landmarks = results.faceLandmarks[0];
+          drawingUtils.drawLandmarks(landmarks, { color: '#00FF00', lineWidth: 1, radius: 1 });
+          drawingUtils.drawConnectors(landmarks, FaceLandmarker.FACE_LANDMARKS_TESSELATION, { color: '#C71585', lineWidth: 1 });
+        }
+
+        ctx.restore();
+        lastVideoTime = video.currentTime;
+      }
+
+      requestAnimationFrame(renderLoop);
+    }
+
+    // Normalize landmarks using inter-pupillary distance (eye centers: index 33 left, 263 right)
+    function normalizeLandmarks(landmarks) {
+      if (!landmarks?.length) return null;
+      const leftEye = landmarks[33];
+      const rightEye = landmarks[263];
+      const eyeDist = Math.hypot(leftEye.x - rightEye.x, leftEye.y - rightEye.y, leftEye.z - rightEye.z);
+      if (eyeDist === 0) return landmarks;
+      const scale = 1 / eyeDist;
+      const originX = leftEye.x, originY = leftEye.y, originZ = leftEye.z;
+
+      return landmarks.map(lm => ({
+        x: (lm.x - originX) * scale,
+        y: (lm.y - originY) * scale,
+        z: (lm.z - originZ) * scale
+      }));
+    }
+
+    // Cosine similarity between two normalized landmark arrays
+    function cosineSimilarity(a, b) {
+      let dot = 0, normA = 0, normB = 0;
+      for (let i = 0; i < a.length; i++) {
+        dot += a[i].x * b[i].x + a[i].y * b[i].y + a[i].z * b[i].z;
+        normA += a[i].x**2 + a[i].y**2 + a[i].z**2;
+        normB += b[i].x**2 + b[i].y**2 + b[i].z**2;
+      }
+      return (normA === 0 || normB === 0) ? 0 : dot / (Math.sqrt(normA) * Math.sqrt(normB));
+    }
+
+    // Average multiple frames for robust template
+    function averageLandmarks(list) {
+      if (!list.length) return null;
+      const avg = Array(478).fill().map(() => ({x:0, y:0, z:0}));
+      list.forEach(landmarks => {
+        landmarks.forEach((lm, i) => {
+          avg[i].x += lm.x;
+          avg[i].y += lm.y;
+          avg[i].z += lm.z;
+        });
+      });
+      const n = list.length;
+      avg.forEach(lm => { lm.x /= n; lm.y /= n; lm.z /= n; });
+      return avg;
+    }
+
+    // Enroll: capture average from 10 frames
+    async function enroll() {
+      if (isProcessing) return;
+      isProcessing = true;
+      enrollBtn.disabled = true;
+      status.textContent = `Enrolling... Hold still and look at camera (capturing 10 frames)`;
+
+      let landmarksList = [];
+      let captured = 0;
+      const maxFrames = 10;
+
+      const interval = setInterval(() => {
+        const results = faceLandmarker.detectForVideo(video, performance.now());
+        if (results.faceLandmarks?.length > 0) {
+          const normalized = normalizeLandmarks(results.faceLandmarks[0]);
+          if (normalized) {
+            landmarksList.push(normalized);
+            captured++;
+          }
+        }
+
+        if (captured >= maxFrames) {
+          const avgTemplate = averageLandmarks(landmarksList);
+          if (avgTemplate) {
+            enrolledTemplates.push(avgTemplate);
+            status.textContent = `Enrolled successfully! (${enrolledTemplates.length} pose${enrolledTemplates.length > 1 ? 's' : ''})`;
+            resultDiv.textContent = "Ready to verify.";
+          } else {
+            status.textContent = "No face detected during enrollment.";
+          }
+          clearInterval(interval);
+          isProcessing = false;
+          enrollBtn.disabled = false;
+        }
+      }, 300);
+    }
+
+    // Verify realtime
+    function verify() {
+      if (isProcessing || enrolledTemplates.length === 0) {
+        if (enrolledTemplates.length === 0) status.textContent = "Enroll at least one pose first!";
+        return;
+      }
+      isProcessing = true;
+      verifyBtn.disabled = true;
+
+      const results = faceLandmarker.detectForVideo(video, performance.now());
+      if (results.faceLandmarks?.length > 0) {
+        const currentNorm = normalizeLandmarks(results.faceLandmarks[0]);
+        if (currentNorm) {
+          let maxSim = -Infinity;
+          enrolledTemplates.forEach(template => {
+            const sim = cosineSimilarity(currentNorm, template);
+            if (sim > maxSim) maxSim = sim;
+          });
+
+          const threshold = 0.92; // Adjust based on your tests (0.88-0.95)
+          resultDiv.style.color = maxSim > threshold ? '#00FF00' : '#FF4444';
+          resultDiv.textContent = maxSim > threshold 
+            ? `MATCH! (${maxSim.toFixed(3)})` 
+            : `NO MATCH (${maxSim.toFixed(3)})`;
+          status.textContent = "Verification complete.";
+        }
+      } else {
+        resultDiv.textContent = "";
+        status.textContent = "No face detected.";
+      }
+
+      isProcessing = false;
+      verifyBtn.disabled = false;
+    }
+
+    // Clear templates
+    function clearTemplates() {
+      enrolledTemplates = [];
+      resultDiv.textContent = "";
+      status.textContent = "All templates cleared. Enroll again.";
+    }
+
+    // Attach buttons
+    document.getElementById('enrollBtn').onclick = enroll;
+    document.getElementById('verifyBtn').onclick = verify;
+    document.getElementById('clearBtn').onclick = clearTemplates;
+
+    // Start
+    init();
+  </script>
+</head>
+<body>
+  <h1>Privacy-Preserving Face Verification Demo (MediaPipe on Browser)</h1>
+  <p>Enroll 1-3 poses (e.g., straight, slight left/right), then verify. All processing on your device — no data sent anywhere.</p>
+  <div id="container">
+    <video id="video" autoplay playsinline></video>
+    <canvas id="canvas"></canvas>
+  </div>
+  <div id="controls">
+    <button id="enrollBtn" disabled>Enroll Pose</button>
+    <button id="verifyBtn" disabled>Verify</button>
+    <button id="clearBtn" disabled>Clear Templates</button>
+  </div>
+  <div id="status">Loading...</div>
+  <div id="result"></div>
+</body>
+</html>
